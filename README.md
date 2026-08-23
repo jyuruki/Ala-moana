@@ -2,7 +2,7 @@
 
 An unofficial, researched, walkable 3D interpretation of Ala Moana Center on Oʻahu.
 
-[Open the live recreation](https://jyuruki.github.io/Ala-moana/)
+[Open the verified live recreation](https://ala-moana.insub.chatgpt.site)
 
 The project models the full mall site as a browser-based first-person environment: the roughly 600-meter ʻEwa-to-Diamond Head retail spine, four public levels, Centerstage, Makai Market, the koi gardens, Target's mauka branch, anchor shells, parking structures, surrounding roads, beach-side context and hundreds of named storefront façades.
 
@@ -65,9 +65,8 @@ npm run build
 npm run build:github
 ```
 
-The main build targets the hosted Vinext application. `build:github` produces the static GitHub Pages artifact in `github-dist/`. Pushes to `main` deploy the static build through the included Pages workflow.
+The main build targets the hosted Vinext application. `build:github` produces the static GitHub Pages artifact in `github-dist/`. The included Pages workflow deploys pushes to `main` once **Settings → Pages → Source** is set to **GitHub Actions** for the repository.
 
 ## Disclaimer
 
 This fan-built project is not affiliated with or endorsed by Ala Moana Center, GGP/Brookfield, or any tenant. Retailer names identify real-world locations for wayfinding context. Directory tenants change frequently; the modeled directory reflects research performed in August 2026.
-
