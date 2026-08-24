@@ -1,15 +1,18 @@
 import * as THREE from "three";
+import { buildDetailedInteriors } from "./interiorBuilder";
 import { LEVEL_HEIGHT, storefronts } from "./mallData";
+import { circleIntersectsRect, pointInRect, type Collider, type InteriorZone, type WalkableZone } from "./spatial";
 
-export type Collider = {
-  box: THREE.Box3;
-  minLevel: number;
-  maxLevel: number;
-};
+export type { Collider, InteriorZone } from "./spatial";
 
 export type WorldBuild = {
   colliders: Collider[];
+  interiorZones: InteriorZone[];
   animated: Array<(elapsed: number, delta: number) => void>;
+  isWalkable: (level: number, x: number, z: number) => boolean;
+  collides: (level: number, x: number, z: number, radius?: number) => boolean;
+  findInterior: (level: number, x: number, z: number) => InteriorZone | null;
+  setActiveLevel: (level: number) => void;
   setTime: (mode: "day" | "dusk" | "night") => void;
   dispose: () => void;
 };
@@ -27,6 +30,7 @@ const shared = {
   plane: new THREE.PlaneGeometry(1, 1),
   cylinder: new THREE.CylinderGeometry(1, 1, 1, 10),
   sphere: new THREE.SphereGeometry(1, 10, 8),
+  cone: new THREE.ConeGeometry(1, 1, 5),
 };
 
 function mat(
@@ -53,9 +57,12 @@ function addBox(
   mesh.receiveShadow = options.receive !== false;
   parent.add(mesh);
   if (options.collider) {
-    mesh.updateMatrixWorld(true);
     colliders.push({
-      box: new THREE.Box3().setFromObject(mesh),
+      x: position[0],
+      z: position[2],
+      halfWidth: size[0] / 2,
+      halfDepth: size[2] / 2,
+      rotation: options.rotation?.[1] ?? 0,
       minLevel: options.collider.minLevel,
       maxLevel: options.collider.maxLevel ?? options.collider.minLevel,
     });
@@ -70,8 +77,8 @@ function makeTextTexture(
   subtitle?: string,
 ) {
   const canvas = document.createElement("canvas");
-  canvas.width = 512;
-  canvas.height = 128;
+  canvas.width = 384;
+  canvas.height = 96;
   const context = canvas.getContext("2d")!;
   context.clearRect(0, 0, canvas.width, canvas.height);
   context.fillStyle = background;
@@ -79,21 +86,21 @@ function makeTextTexture(
   context.strokeStyle = "rgba(255,255,255,.18)";
   context.lineWidth = 4;
   context.strokeRect(3, 3, canvas.width - 6, canvas.height - 6);
-  const maxWidth = 462;
-  let fontSize = title.length > 25 ? 30 : title.length > 16 ? 37 : 46;
+  const maxWidth = 346;
+  let fontSize = title.length > 25 ? 23 : title.length > 16 ? 28 : 35;
   context.font = `600 ${fontSize}px Arial, sans-serif`;
-  while (context.measureText(title).width > maxWidth && fontSize > 24) {
+  while (context.measureText(title).width > maxWidth && fontSize > 18) {
     fontSize -= 2;
     context.font = `600 ${fontSize}px Arial, sans-serif`;
   }
   context.fillStyle = foreground;
   context.textAlign = "center";
   context.textBaseline = "middle";
-  context.fillText(title, canvas.width / 2, subtitle ? 52 : 64);
+  context.fillText(title, canvas.width / 2, subtitle ? 39 : 48);
   if (subtitle) {
-    context.font = "500 20px Arial, sans-serif";
+    context.font = "500 15px Arial, sans-serif";
     context.fillStyle = "rgba(255,255,255,.72)";
-    context.fillText(subtitle, canvas.width / 2, 97);
+    context.fillText(subtitle, canvas.width / 2, 73);
   }
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
@@ -128,6 +135,7 @@ function addLabel(
 
 function addPalm(
   parent: THREE.Object3D,
+  colliders: Collider[],
   x: number,
   z: number,
   baseY: number,
@@ -140,6 +148,8 @@ function addPalm(
   trunk.rotation.z = ((x * 17 + z * 11) % 7) * 0.007;
   trunk.castShadow = true;
   parent.add(trunk);
+  const level = Math.max(0, Math.min(3, Math.round(baseY / LEVEL_HEIGHT)));
+  colliders.push({ x, z, halfWidth: 0.5, halfDepth: 0.5, rotation: 0, minLevel: level, maxLevel: level, label: "Palm trunk" });
 
   const crown = new THREE.Group();
   crown.position.set(x, baseY + height, z);
@@ -185,8 +195,8 @@ function addPlanter(
   }
 }
 
-function addRoadLine(parent: THREE.Object3D, x: number, z: number, width: number, depth: number, rotationY = 0) {
-  const line = new THREE.Mesh(shared.box, mat("#efe6c7", 0.9));
+function addRoadLine(parent: THREE.Object3D, x: number, z: number, width: number, depth: number, material: THREE.Material, rotationY = 0) {
+  const line = new THREE.Mesh(shared.box, material);
   line.position.set(x, 0.055, z);
   line.scale.set(width, 0.035, depth);
   line.rotation.y = rotationY;
@@ -195,25 +205,112 @@ function addRoadLine(parent: THREE.Object3D, x: number, z: number, width: number
 
 function addCar(
   parent: THREE.Object3D,
+  colliders: Collider[],
   x: number,
   z: number,
   y: number,
   rotationY: number,
-  color: THREE.ColorRepresentation,
+  materials: { body: THREE.Material; roof: THREE.Material },
 ) {
   const group = new THREE.Group();
   group.position.set(x, y, z);
   group.rotation.y = rotationY;
   parent.add(group);
-  const body = new THREE.Mesh(shared.box, mat(color, 0.3, 0.2));
+  const body = new THREE.Mesh(shared.box, materials.body);
   body.scale.set(2.05, 0.62, 4.3);
   body.position.y = 0.58;
   body.castShadow = true;
   group.add(body);
-  const roof = new THREE.Mesh(shared.box, mat("#9cb3bd", 0.18, 0.15, { transparent: true, opacity: 0.82 }));
+  const roof = new THREE.Mesh(shared.box, materials.roof);
   roof.scale.set(1.6, 0.72, 2.15);
   roof.position.set(0, 1.18, -0.15);
   group.add(roof);
+  colliders.push({ x, z, halfWidth: 1.03, halfDepth: 2.15, rotation: rotationY, minLevel: 0, maxLevel: 0, label: "Parked car" });
+}
+
+function addDiningFurniture(
+  parent: THREE.Object3D,
+  colliders: Collider[],
+  args: { level: number; x1: number; x2: number; zRows: number[]; aisleX: number; aisleZ: number; name: string },
+  materials: { table: THREE.Material; chair: THREE.Material; light: THREE.Material },
+) {
+  const tables: THREE.Matrix4[] = [];
+  const chairs: THREE.Matrix4[] = [];
+  const pendants: THREE.Matrix4[] = [];
+  const helper = new THREE.Object3D();
+  const baseY = args.level * LEVEL_HEIGHT;
+  for (let x = args.x1; x <= args.x2; x += 11) {
+    for (const z of args.zRows) {
+      if (Math.abs(x - args.aisleX) < 7 && Math.abs(z - args.aisleZ) < 5) continue;
+      helper.position.set(x, baseY + 0.79, z);
+      helper.scale.set(2.25, 0.14, 1.4);
+      helper.rotation.set(0, 0, 0);
+      helper.updateMatrix();
+      tables.push(helper.matrix.clone());
+      colliders.push({ x, z, halfWidth: 1.13, halfDepth: 1.65, rotation: 0, minLevel: args.level, maxLevel: args.level, label: `${args.name} dining cluster` });
+      for (const side of [-1, 1]) {
+        helper.position.set(x, baseY + 0.43, z + side * 1.32);
+        helper.scale.set(0.62, 0.82, 0.62);
+        helper.updateMatrix();
+        chairs.push(helper.matrix.clone());
+      }
+      helper.position.set(x, baseY + 5.7, z);
+      helper.scale.set(0.5, 0.18, 0.5);
+      helper.updateMatrix();
+      pendants.push(helper.matrix.clone());
+    }
+  }
+  for (const [name, matrices, material] of [
+    [`${args.name} tables`, tables, materials.table],
+    [`${args.name} chairs`, chairs, materials.chair],
+    [`${args.name} pendants`, pendants, materials.light],
+  ] as Array<[string, THREE.Matrix4[], THREE.Material]>) {
+    const mesh = new THREE.InstancedMesh(shared.box, material, matrices.length);
+    mesh.name = name;
+    matrices.forEach((matrix, index) => mesh.setMatrixAt(index, matrix));
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.receiveShadow = true;
+    parent.add(mesh);
+  }
+}
+
+function batchStaticMeshes(root: THREE.Object3D) {
+  type Batch = { geometry: THREE.BufferGeometry; material: THREE.Material; meshes: THREE.Mesh[]; cast: boolean; receive: boolean };
+  const batches = new Map<string, Batch>();
+  root.updateMatrixWorld(true);
+  root.traverse((object) => {
+    if (!(object instanceof THREE.Mesh) || object instanceof THREE.InstancedMesh || object.userData.noBatch) return;
+    if (Array.isArray(object.material)) return;
+    if (![shared.box, shared.cylinder, shared.sphere, shared.cone].includes(object.geometry)) return;
+    const key = `${object.geometry.uuid}:${object.material.uuid}:${object.castShadow ? 1 : 0}:${object.receiveShadow ? 1 : 0}`;
+    const batch: Batch = batches.get(key) ?? {
+      geometry: object.geometry,
+      material: object.material,
+      meshes: [] as THREE.Mesh[],
+      cast: object.castShadow,
+      receive: object.receiveShadow,
+    };
+    batch.meshes.push(object);
+    batches.set(key, batch);
+  });
+
+  const rootInverse = root.matrixWorld.clone().invert();
+  let batchIndex = 0;
+  for (const batch of batches.values()) {
+    if (batch.meshes.length < 2) continue;
+    const mesh = new THREE.InstancedMesh(batch.geometry, batch.material, batch.meshes.length);
+    mesh.name = `Static architecture batch ${++batchIndex}`;
+    mesh.castShadow = batch.cast;
+    mesh.receiveShadow = batch.receive;
+    batch.meshes.forEach((source, index) => {
+      mesh.setMatrixAt(index, new THREE.Matrix4().multiplyMatrices(rootInverse, source.matrixWorld));
+      source.removeFromParent();
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.computeBoundingBox();
+    mesh.computeBoundingSphere();
+    root.add(mesh);
+  }
 }
 
 function addParkingDeck(
@@ -226,17 +323,17 @@ function addParkingDeck(
   parent.add(group);
   const floorStep = 3.8;
   for (let level = 0; level < args.levels; level += 1) {
-    const y = 0.28 + level * floorStep;
+    const y = level === 0 ? -0.28 : 0.28 + level * floorStep;
     addBox(group, colliders, [args.width, 0.55, args.depth], [args.x, y, args.z], {
       material: materials.concrete,
       receive: true,
       collider: level === 0 ? undefined : { minLevel: 99 },
     });
-    addBox(group, colliders, [args.width, 0.32, 0.45], [args.x, y + 1.45, args.z - args.depth / 2], { material: materials.dark });
-    addBox(group, colliders, [args.width, 0.32, 0.45], [args.x, y + 1.45, args.z + args.depth / 2], { material: materials.dark });
+    addBox(group, colliders, [args.width, 0.32, 0.45], [args.x, y + 1.45, args.z - args.depth / 2], { material: materials.dark, collider: level === 0 ? { minLevel: 0 } : undefined });
+    addBox(group, colliders, [args.width, 0.32, 0.45], [args.x, y + 1.45, args.z + args.depth / 2], { material: materials.dark, collider: level === 0 ? { minLevel: 0 } : undefined });
     for (let xIndex = -2; xIndex <= 2; xIndex += 1) {
       for (const zSide of [-1, 1]) {
-        addBox(group, colliders, [0.7, floorStep, 0.7], [args.x + (xIndex * args.width) / 5, y + floorStep / 2, args.z + zSide * (args.depth / 2 - 3)], { material: materials.concrete });
+        addBox(group, colliders, [0.7, floorStep, 0.7], [args.x + (xIndex * args.width) / 5, y + floorStep / 2, args.z + zSide * (args.depth / 2 - 3)], { material: materials.concrete, collider: level === 0 ? { minLevel: 0 } : undefined });
       }
     }
     if (level > 0 && level % 2 === 0) {
@@ -282,8 +379,7 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
     dark: mat("#252b2b", 0.72, 0.18),
     wood: mat("#72503b", 0.7),
     terracotta: mat("#9a553f", 0.86),
-    glass: mat("#7395a1", 0.08, 0.08, { transparent: true, opacity: 0.42 }),
-    storefrontGlass: mat("#24393d", 0.12, 0.2, { transparent: true, opacity: 0.9, emissive: "#142326", emissiveIntensity: 0.9 }),
+    glass: mat("#7395a1", 0.08, 0.08, { transparent: false, opacity: 0.42, depthWrite: true, alphaHash: true }),
     lava: mat("#242522", 1),
     leaf: mat("#24553b", 0.9),
     leafLight: mat("#4f7c42", 0.95),
@@ -291,10 +387,12 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
     trunk: mat("#735740", 1),
     water: mat("#12586a", 0.08, 0.15, { transparent: true, opacity: 0.82, emissive: "#063b45", emissiveIntensity: 0.32 }),
     road: mat("#3e4648", 1),
+    roadLine: mat("#efe6c7", 0.9),
     sidewalk: mat("#b9ad96", 0.96),
     stage: mat("#6b3328", 0.65),
     curtain: mat("#7f1e22", 0.86),
     solar: mat("#20384a", 0.28, 0.45),
+    diningLight: new THREE.MeshBasicMaterial({ color: "#ffd59a", toneMapped: false }),
   };
 
   scene.background = new THREE.Color("#93bdd2");
@@ -344,12 +442,12 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
     addBox(root, colliders, [w, 0.16, d], [x, 0.01, z], { material: materials.road, rotation: [0, r, 0] });
   }
   for (let x = -380; x <= 380; x += 30) {
-    addRoadLine(root, x, -212, 13, 0.34);
-    addRoadLine(root, x, 220, 13, 0.34);
+    addRoadLine(root, x, -212, 13, 0.34, materials.roadLine);
+    addRoadLine(root, x, 220, 13, 0.34, materials.roadLine);
   }
-  for (let z = -185; z <= 190; z += 28) addRoadLine(root, -424, z, 0.34, 12);
+  for (let z = -185; z <= 190; z += 28) addRoadLine(root, -424, z, 0.34, 12, materials.roadLine);
   for (let x = -350; x <= 330; x += 14) {
-    if (Math.abs(x) % 42 < 14) addRoadLine(root, x, -145, 7, 0.22);
+    if (Math.abs(x) % 42 < 14) addRoadLine(root, x, -145, 7, 0.22, materials.roadLine);
   }
 
   addLabel(root, "KAPIʻOLANI BLVD", [-340, 1.4, -197], [30, 4.5], 0, "rgba(34,64,54,.9)", "#fff");
@@ -360,8 +458,9 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
   // Koʻolau-inspired distant ridge and Honolulu skyline context.
   const ridgeMaterial = mat("#4d725d", 1);
   for (let i = 0; i < 17; i += 1) {
-    const mountain = new THREE.Mesh(new THREE.ConeGeometry(65 + (i % 4) * 14, 105 + (i % 5) * 18, 5), ridgeMaterial);
+    const mountain = new THREE.Mesh(shared.cone, ridgeMaterial);
     mountain.position.set(-520 + i * 65, 45, -510 - (i % 3) * 32);
+    mountain.scale.set(65 + (i % 4) * 14, 105 + (i % 5) * 18, 65 + (i % 4) * 14);
     mountain.rotation.y = i * 0.47;
     root.add(mountain);
   }
@@ -386,81 +485,80 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
   // Open-air floor plates. The center opening remains visible through the upper levels.
   for (let level = 0; level <= 2; level += 1) {
     const y = level * LEVEL_HEIGHT - 0.28;
-    addBox(root, colliders, [300, 0.6, 55], [-180, y, 0], { material: materials.pale, receive: true });
-    addBox(root, colliders, [300, 0.6, 55], [180, y, 0], { material: materials.pale, receive: true });
+    addBox(root, colliders, [300, 0.6, 58], [-180, y, 0], { material: materials.pale, receive: true });
+    addBox(root, colliders, [300, 0.6, 58], [180, y, 0], { material: materials.pale, receive: true });
     addBox(root, colliders, [64, 0.6, 12], [0, y, -22], { material: materials.pale, receive: true });
     addBox(root, colliders, [64, 0.6, 12], [0, y, 22], { material: materials.pale, receive: true });
     addBox(root, colliders, [78, 0.6, 105], [95, y, -77], { material: materials.pale, receive: true });
-    if (level < 2) addBox(root, colliders, [150, 0.6, 78], [-5, y, 68], { material: materials.pale, receive: true });
+    if (level < 2) addBox(root, colliders, [150, 0.6, 90], [-5, y, 73], { material: materials.pale, receive: true });
+    if (level === 1) {
+      addBox(root, colliders, [130, 0.6, 52], [215, y, -87], { material: materials.pale, receive: true });
+      addBox(root, colliders, [22, 0.6, 20], [144, y, -105], { material: materials.pale, receive: true });
+    }
     for (let x = -300; x <= 300; x += 38) {
-      addBox(root, colliders, [0.65, 8.5, 0.65], [x, y + 4.25, -28], { material: materials.cream, cast: true });
-      addBox(root, colliders, [0.65, 8.5, 0.65], [x, y + 4.25, 28], { material: materials.cream, cast: true });
+      addBox(root, colliders, [0.65, 8.5, 0.65], [x, y + 4.25, -16.5], { material: materials.cream, cast: true, collider: { minLevel: level } });
+      addBox(root, colliders, [0.65, 8.5, 0.65], [x, y + 4.25, 16.5], { material: materials.cream, cast: true, collider: { minLevel: level } });
     }
   }
-  addBox(root, colliders, [225, 0.6, 102], [190, 3 * LEVEL_HEIGHT - 0.28, 55], { material: materials.pale, receive: true });
-
-  // Store shells and individually labeled façades based on the current directory.
-  for (const store of storefronts) {
-    const baseY = store.level * LEVEL_HEIGHT;
-    const normalX = Math.sin(store.rotation);
-    const normalZ = Math.cos(store.rotation);
-    const centerX = store.x - normalX * store.depth * 0.5;
-    const centerZ = store.z - normalZ * store.depth * 0.5;
-    const shell = addBox(root, colliders, [store.width, 6.8, store.depth], [centerX, baseY + 3.4, centerZ], {
-      material: materials.storefrontGlass,
-      rotation: [0, store.rotation, 0],
-      collider: { minLevel: store.level },
-      cast: true,
-    });
-    shell.userData.store = store.name;
-    const fasciaMaterial = mat(store.color, 0.64, 0.06, { emissive: store.color, emissiveIntensity: 0.12 });
-    addBox(root, colliders, [store.width * 0.94, 0.52, 0.35], [store.x - normalX * 0.08, baseY + 6.25, store.z - normalZ * 0.08], {
-      material: fasciaMaterial,
-      rotation: [0, store.rotation, 0],
-    });
-    addLabel(
-      root,
-      store.name,
-      [store.x + normalX * 0.06, baseY + 4.55, store.z + normalZ * 0.06],
-      [store.width * 0.82, 2.1],
-      store.rotation,
-      store.category === "food" ? "rgba(91,48,30,.94)" : "rgba(20,31,33,.94)",
-      "#fffdf4",
-    );
-    addBox(root, colliders, [store.width * 0.88, 0.18, 2.4], [store.x + normalX * 1.15, baseY + 6.55, store.z + normalZ * 1.15], {
-      material: store.category === "food" ? materials.terracotta : materials.dark,
-      rotation: [0, store.rotation, 0],
-    });
+  for (const level of [1, 2]) {
+    addBox(root, colliders, [112, 0.6, 40], [-180, level * LEVEL_HEIGHT - 0.28, 47.5], { material: materials.pale, receive: true });
   }
+  addBox(root, colliders, [225, 0.6, 102], [190, 3 * LEVEL_HEIGHT - 0.28, 55], { material: materials.pale, receive: true });
+  addBox(root, colliders, [5, 0.6, 18], [303.5, 3 * LEVEL_HEIGHT - 0.28, 5], { material: materials.pale, receive: true });
 
-  // Anchor buildings: deliberately different eras and material languages.
-  addBox(root, colliders, [74, 28, 112], [-342, 14, 0], { material: materials.concreteLight, cast: true, collider: { minLevel: 0, maxLevel: 3 } });
-  addBox(root, colliders, [72, 19, 106], [-303.5, 13.5, 0], { material: materials.glass });
-  addLabel(root, "NORDSTROM", [-304.5, 17, 0], [38, 8], Math.PI / 2, "rgba(235,232,218,.9)", "#ffffff", "ʻEWA WING");
+  const walkableZones: WalkableZone[] = [
+    { level: 0, x: -15, z: 2, halfWidth: 425, halfDepth: 228, rotation: 0 },
+    ...[1, 2].flatMap((level) => [
+      { level, x: -180, z: 0, halfWidth: 150, halfDepth: 29, rotation: 0 },
+      { level, x: 180, z: 0, halfWidth: 150, halfDepth: 29, rotation: 0 },
+      { level, x: 0, z: -22, halfWidth: 32, halfDepth: 6, rotation: 0 },
+      { level, x: 0, z: 22, halfWidth: 32, halfDepth: 6, rotation: 0 },
+      { level, x: 95, z: -77, halfWidth: 39, halfDepth: 52.5, rotation: 0 },
+    ]),
+    { level: 1, x: -5, z: 73, halfWidth: 75, halfDepth: 45, rotation: 0 },
+    { level: 1, x: -180, z: 47.5, halfWidth: 56, halfDepth: 20, rotation: 0 },
+    { level: 1, x: 215, z: -87, halfWidth: 65, halfDepth: 26, rotation: 0 },
+    { level: 1, x: 144, z: -105, halfWidth: 11, halfDepth: 10, rotation: 0 },
+    { level: 2, x: -180, z: 47.5, halfWidth: 56, halfDepth: 20, rotation: 0 },
+    { level: 3, x: 190, z: 55, halfWidth: 112.5, halfDepth: 51, rotation: 0 },
+    { level: 3, x: 303.5, z: 5, halfWidth: 2.5, halfDepth: 9, rotation: 0 },
+  ];
 
-  addBox(root, colliders, [82, 30, 122], [344, 15, 5], { material: materials.cream, cast: true, collider: { minLevel: 0, maxLevel: 3 } });
-  for (let z = -48; z <= 58; z += 10) addBox(root, colliders, [1, 26, 2.3], [302.7, 14, z], { material: materials.pale });
-  addLabel(root, "macy's", [302.6, 17, 5], [38, 9], -Math.PI / 2, "rgba(219,207,183,.96)", "#a81f2a", "DIAMOND HEAD WING");
+  // Every current directory placement now has an open doorway, authored shell,
+  // merchandise, fixtures and an archetype-specific or reference-led interior.
+  const interiors = buildDetailedInteriors(root, storefronts, colliders);
+  addDiningFurniture(root, colliders, {
+    level: 0, x1: -65, x2: 45, zRows: [66, 80, 94], aisleX: -18, aisleZ: 80, name: "Makai Market",
+  }, { table: materials.pale, chair: materials.dark, light: materials.diningLight });
+  addDiningFurniture(root, colliders, {
+    level: 1, x1: 165, x2: 264, zRows: [-99, -87, -75], aisleX: 215, aisleZ: -87, name: "The Lanai",
+  }, { table: materials.wood, chair: materials.dark, light: materials.diningLight });
 
-  addBox(root, colliders, [122, 27, 72], [-180, 13.5, 82], { material: materials.concreteLight, cast: true, collider: { minLevel: 0, maxLevel: 3 } });
-  addBox(root, colliders, [105, 16, 0.8], [-180, 13, 45.5], { material: materials.glass });
-  addLabel(root, "Bloomingdale's", [-180, 16.5, 44.8], [50, 9], 0, "rgba(224,220,210,.96)", "#171b1c", "ʻEWA · MAKAI");
+  // The broad anchors are assembled as stacked interiors. These lower podiums
+  // and vacant shells preserve their recognizable exterior mass without
+  // putting one impassable collider through every retail floor.
+  addBox(root, colliders, [68, 8.4, 68], [-338.5, 4.2, 0], { material: materials.concreteLight, cast: true, collider: { minLevel: 0 } });
+  addLabel(root, "NORDSTROM", [-303.9, 17, 0], [38, 8], Math.PI / 2, "rgba(235,232,218,.9)", "#ffffff", "ʻEWA WING");
 
-  addBox(root, colliders, [106, 27, 88], [20, 13.5, 106], { material: materials.cream, cast: true, collider: { minLevel: 0, maxLevel: 3 } });
-  addBox(root, colliders, [112, 2.2, 98], [20, 28, 106], { material: materials.terracotta, rotation: [0, 0, 0.03] });
-  addLabel(root, "FORMER NEIMAN MARCUS", [20, 16.5, 61.4], [54, 8], 0, "rgba(224,211,181,.96)", "#5e4936", "VACANT · CLOSED MAY 2026");
+  for (let z = -48; z <= 58; z += 10) addBox(root, colliders, [0.38, 25, 2.3], [374.2, 16, z], { material: materials.pale });
+  addLabel(root, "macy's", [302.2, 17, 5], [38, 9], -Math.PI / 2, "rgba(219,207,183,.96)", "#a81f2a", "DIAMOND HEAD WING");
 
-  addBox(root, colliders, [126, 28, 76], [96, 14, -151], { material: materials.pale, cast: true, collider: { minLevel: 0, maxLevel: 3 } });
-  addBox(root, colliders, [116, 17, 1], [96, 14, -112.6], { material: materials.glass });
-  addLabel(root, "TARGET", [96, 18, -112], [47, 10], 0, "rgba(238,235,221,.96)", "#cc2936", "MAUKA WING");
-  addLabel(root, "FORMER SAKS OFF 5TH", [96, 5.2, -111.8], [42, 6.5], 0, "rgba(215,211,200,.96)", "#5b5e5b", "VACANT · CLOSED FEB 2026");
+  addBox(root, colliders, [104, 8.4, 64], [-180, 4.2, 81], { material: materials.concreteLight, cast: true, collider: { minLevel: 0 } });
+  addLabel(root, "Bloomingdale's", [-180, 16.5, 48.6], [50, 9], Math.PI, "rgba(224,220,210,.96)", "#171b1c", "ʻEWA · MAKAI");
 
-  addBox(root, colliders, [80, 9, 104], [-348, 4.5, 72], { material: materials.pale, cast: true, collider: { minLevel: 0 } });
-  addLabel(root, "FOODLAND FARMS", [-307.5, 5.2, 72], [31, 7], Math.PI / 2, "rgba(43,87,53,.96)", "#ffffff");
+  addBox(root, colliders, [94, 18, 72], [20, 18, 106], { material: materials.cream, cast: true, collider: { minLevel: 1, maxLevel: 2 } });
+  addBox(root, colliders, [100, 1.35, 78], [20, 27.7, 106], { material: materials.terracotta, rotation: [0, 0, 0.03] });
+  addLabel(root, "FORMER NEIMAN MARCUS", [20, 16.5, 69.6], [54, 8], Math.PI, "rgba(224,211,181,.96)", "#5e4936", "VACANT · CLOSED MAY 2026");
+
+  addBox(root, colliders, [110, 8.4, 60], [96, 4.2, -148], { material: materials.pale, cast: true, collider: { minLevel: 0 } });
+  addLabel(root, "TARGET", [96, 18, -111.6], [47, 10], 0, "rgba(238,235,221,.96)", "#cc2936", "MAUKA WING");
+  addLabel(root, "FORMER SAKS OFF 5TH", [96, 5.2, -117.7], [42, 6.5], 0, "rgba(215,211,200,.96)", "#5b5e5b", "VACANT · CLOSED FEB 2026");
+
+  addLabel(root, "FOODLAND FARMS", [-307.1, 5.2, 72], [31, 7], Math.PI / 2, "rgba(43,87,53,.96)", "#ffffff");
 
   // Centerstage, translucent gable and the vertical heart of the mall.
   addBox(root, colliders, [42, 0.8, 18], [0, 0.55, 29], { material: materials.stage, cast: true, collider: { minLevel: 0 } });
-  addBox(root, colliders, [40, 10, 1.1], [0, 5.5, 38], { material: materials.curtain, cast: true });
+  addBox(root, colliders, [40, 7.5, 1.1], [0, 4.3, 38], { material: materials.curtain, cast: true, collider: { minLevel: 0 } });
   addLabel(root, "ALA MOANA CENTERSTAGE", [0, 9.3, 37.35], [35, 4.5], Math.PI, "rgba(58,38,31,.98)", "#f7e3bd");
   for (const x of [-28, 28]) {
     for (const z of [-25, 34]) addBox(root, colliders, [1.3, 30, 1.3], [x, 15, z], { material: materials.cream, cast: true });
@@ -468,11 +566,11 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
   const roofGlass = mat("#d9ebdf", 0.14, 0.04, { transparent: true, opacity: 0.66, emissive: "#c59d67", emissiveIntensity: 0.16, side: THREE.DoubleSide });
   addBox(root, colliders, [32, 0.7, 68], [-13.2, 31.4, 4.5], { material: roofGlass, rotation: [0, 0, -0.39] });
   addBox(root, colliders, [32, 0.7, 68], [13.2, 31.4, 4.5], { material: roofGlass, rotation: [0, 0, 0.39] });
-  for (let z = -25; z <= 34; z += 10) {
-    addBox(root, colliders, [1, 1, 69], [0, 36.8, z], { material: materials.dark, rotation: [Math.PI / 2, 0, 0] });
+  for (let z = -24; z <= 34; z += 9.7) {
+    addBox(root, colliders, [31, 0.52, 0.62], [0, 36.25, z], { material: materials.dark });
   }
-  for (let row = 0; row < 4; row += 1) {
-    const bench = addBox(root, colliders, [21, 0.55, 2.2], [0, 0.62, 10 + row * 4.2], { material: materials.wood, collider: { minLevel: 0 } });
+  for (let row = 0; row < 3; row += 1) {
+    const bench = addBox(root, colliders, [21, 0.55, 2.2], [0, 0.62, 7.5 + row * 4.1], { material: materials.wood, collider: { minLevel: 0 } });
     bench.castShadow = true;
   }
   const stageLight = new THREE.PointLight("#ffbe75", 48, 56, 1.6);
@@ -480,16 +578,17 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
   root.add(stageLight);
 
   // Balcony glass around Centerstage.
-  for (let level = 1; level <= 3; level += 1) {
+  for (let level = 1; level <= 2; level += 1) {
     const y = level * LEVEL_HEIGHT + 1.15;
-    addBox(root, colliders, [66, 1.75, 0.22], [0, y, -15], { material: materials.glass });
-    addBox(root, colliders, [0.22, 1.75, 42], [-33, y, 6], { material: materials.glass });
-    addBox(root, colliders, [0.22, 1.75, 42], [33, y, 6], { material: materials.glass });
+    addBox(root, colliders, [66, 1.75, 0.22], [0, y, -15], { material: materials.glass, collider: { minLevel: level } });
+    addBox(root, colliders, [0.22, 1.75, 30], [-33, y, 0], { material: materials.glass, collider: { minLevel: level } });
+    addBox(root, colliders, [0.22, 1.75, 30], [33, y, 0], { material: materials.glass, collider: { minLevel: level } });
   }
 
   // Escalators and glass elevator cores at four useful circulation points.
-  for (const [coreX, coreZ] of [[-125, -2], [0, -8], [95, -42], [185, 0]] as Array<[number, number]>) {
-    addBox(root, colliders, [8, 28, 8], [coreX + 10, 14, coreZ], { material: materials.glass });
+  for (const [coreX, coreZ] of [[-125, -2], [0, -22], [95, -15], [185, 0]] as Array<[number, number]>) {
+    const shaftZ = coreX === 0 ? coreZ + 10 : coreZ;
+    addBox(root, colliders, [8, 28, 8], [coreX + 10, 14, shaftZ], { material: materials.glass, collider: { minLevel: 0, maxLevel: 3 } });
     for (let level = 0; level < 3; level += 1) {
       const ramp = addBox(root, colliders, [3.4, 0.65, 20], [coreX, level * LEVEL_HEIGHT + 4.5, coreZ], {
         material: materials.dark,
@@ -505,6 +604,7 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
   for (const [x, z, w, d] of [[75, 3, 26, 8], [98, -1, 23, 10], [120, 3, 18, 8]] as Array<[number, number, number, number]>) {
     addBox(root, colliders, [w, 0.35, d], [x, LEVEL_HEIGHT + 0.05, z], { material: materials.lava, collider: { minLevel: 1 } });
     const water = addBox(root, colliders, [w - 2, 0.11, d - 2], [x, LEVEL_HEIGHT + 0.27, z], { material: materials.water });
+    water.userData.noBatch = true;
     animated.push((elapsed) => { water.position.y = LEVEL_HEIGHT + 0.27 + Math.sin(elapsed * 1.4 + x) * 0.025; });
   }
   for (let i = 0; i < 16; i += 1) {
@@ -531,21 +631,25 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
     bowl.position.y = 0.6 + i * 1.7;
     fountain.add(bowl);
   }
+  colliders.push({ x: 175, z: 11, halfWidth: 4.8, halfDepth: 4.8, rotation: 0, minLevel: 0, maxLevel: 0, label: "Waiola fountain" });
   const guardian = new THREE.Mesh(new THREE.TorusKnotGeometry(2.1, 0.6, 54, 8), mat("#71523d", 0.38, 0.72));
   guardian.position.set(-235, LEVEL_HEIGHT + 3.2, 8);
   guardian.scale.set(1, 1.35, 1);
   root.add(guardian);
+  colliders.push({ x: -235, z: 8, halfWidth: 2.8, halfDepth: 2.8, rotation: 0, minLevel: 1, maxLevel: 1, label: "Kiaʻi sculpture" });
   const pumpkin = new THREE.Mesh(new THREE.SphereGeometry(2.7, 20, 12), mat("#d9a431", 0.38, 0.35));
   pumpkin.position.set(-170, LEVEL_HEIGHT + 2.7, 10);
   pumpkin.scale.set(1, 0.88, 1);
   root.add(pumpkin);
+  colliders.push({ x: -170, z: 10, halfWidth: 3, halfDepth: 3, rotation: 0, minLevel: 1, maxLevel: 1, label: "Pumpkin sculpture" });
   for (let i = 0; i < 12; i += 1) {
-    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.16 + (i % 3) * 0.08, 7, 5), materials.dark);
+    const dot = new THREE.Mesh(shared.sphere, materials.dark);
     const angle = (i / 12) * Math.PI * 2;
     dot.position.set(-170 + Math.sin(angle) * 2.55, LEVEL_HEIGHT + 2.7 + Math.sin(i * 2.2) * 1.5, 10 + Math.cos(angle) * 2.55);
+    dot.scale.setScalar(0.16 + (i % 3) * 0.08);
     root.add(dot);
   }
-  addLabel(root, "A L O H A", [25, LEVEL_HEIGHT * 2 + 4, 4], [32, 7], Math.PI / 2, "rgba(42,114,103,.95)", "#ffe39a");
+  addLabel(root, "A L O H A", [40, LEVEL_HEIGHT * 2 + 4, 4], [32, 7], Math.PI / 2, "rgba(42,114,103,.95)", "#ffe39a");
 
   // Irregular tropical landscaping along the main promenade and arrival edges.
   const palmMaterials = { trunk: materials.trunk, leaf: materials.leaf };
@@ -556,12 +660,12 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
     [72, 183, 0, 15], [155, 185, 0, 17], [265, 180, 0, 16], [335, 145, 0, 14],
     [-360, 292, 0, 16], [-280, 330, 0, 17], [-185, 285, 0, 15], [-65, 350, 0, 18],
     [65, 292, 0, 16], [175, 345, 0, 17], [280, 286, 0, 16], [360, 350, 0, 15],
-  ] as Array<[number, number, number, number]>) addPalm(root, x, z, y, h, palmMaterials);
+  ] as Array<[number, number, number, number]>) addPalm(root, colliders, x, z, y, h, palmMaterials);
 
   for (const [x, z, y, w, d, level] of [
     [-220, 11, LEVEL_HEIGHT, 18, 6, 1], [-145, -10, LEVEL_HEIGHT, 24, 7, 1], [-92, 10, LEVEL_HEIGHT, 16, 6, 1],
     [58, 10, 0, 18, 7, 0], [135, -10, 0, 20, 6, 0], [225, 10, LEVEL_HEIGHT, 17, 6, 1],
-    [145, 62, LEVEL_HEIGHT * 3, 22, 8, 3], [220, 72, LEVEL_HEIGHT * 3, 26, 8, 3],
+    [145, 62, LEVEL_HEIGHT * 3, 22, 8, 3], [220, 60, LEVEL_HEIGHT * 3, 26, 8, 3],
   ] as Array<[number, number, number, number, number, number]>) {
     addPlanter(root, colliders, x, z, y, w, d, { lava: materials.lava, leaf: materials.leafLight, accent: materials.ti }, level);
   }
@@ -570,8 +674,8 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
   addParkingDeck(root, colliders, { x: -205, z: -105, width: 245, depth: 65, levels: 9, name: "MAUKA ʻEWA", accent: "#f4ca6b" }, materials);
   addParkingDeck(root, colliders, { x: 85, z: -181, width: 145, depth: 50, levels: 4, name: "TARGET GARAGE", accent: "#e15b5b" }, materials);
   addParkingDeck(root, colliders, { x: 240, z: -95, width: 155, depth: 60, levels: 3, name: "MAUKA GARAGE", accent: "#78c7bd" }, materials);
-  addParkingDeck(root, colliders, { x: -285, z: 126, width: 145, depth: 62, levels: 3, name: "ʻEWA MAKAI", accent: "#e4a26d" }, materials);
-  addParkingDeck(root, colliders, { x: -70, z: 142, width: 105, depth: 55, levels: 3, name: "MAKAI WEST", accent: "#94b7d7" }, materials);
+  addParkingDeck(root, colliders, { x: -285, z: 140, width: 145, depth: 62, levels: 3, name: "ʻEWA MAKAI", accent: "#e4a26d" }, materials);
+  addParkingDeck(root, colliders, { x: -70, z: 148, width: 105, depth: 55, levels: 3, name: "MAKAI WEST", accent: "#94b7d7" }, materials);
   addParkingDeck(root, colliders, { x: 190, z: 142, width: 180, depth: 58, levels: 3, name: "MAKAI EAST", accent: "#b9d27c" }, materials);
 
   // Park Lane's low residential blocks rise directly from the makai parking podium.
@@ -595,6 +699,8 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
 
   // Ground parking aisles, striping and a representative variety of cars.
   const carColors = ["#d8d7ce", "#2a373d", "#9a3030", "#587590", "#d3b65d", "#5e6664"];
+  const carBodyMaterials = carColors.map((color) => mat(color, 0.3, 0.2));
+  const carRoofMaterial = mat("#9cb3bd", 0.18, 0.15, { transparent: false, opacity: 0.82, depthWrite: true, alphaHash: true });
   const parkingBands = [
     { x1: -380, x2: -260, z: 178, rot: Math.PI / 2 },
     { x1: -135, x2: 120, z: 178, rot: Math.PI / 2 },
@@ -604,8 +710,11 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
   let carIndex = 0;
   for (const band of parkingBands) {
     for (let x = band.x1; x <= band.x2; x += 12) {
-      addRoadLine(root, x, band.z, 0.16, 11, 0);
-      if ((carIndex + Math.round(x)) % 3 !== 0) addCar(root, x + 4.8, band.z, 0.1, band.rot, carColors[carIndex++ % carColors.length]);
+      addRoadLine(root, x, band.z, 0.16, 11, materials.roadLine, 0);
+      if ((carIndex + Math.round(x)) % 3 !== 0) {
+        const body = carBodyMaterials[carIndex++ % carBodyMaterials.length];
+        addCar(root, colliders, x + 4.8, band.z, 0.1, band.rot, { body, roof: carRoofMaterial });
+      }
     }
   }
 
@@ -613,12 +722,68 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
   for (const [x, z, title, detail, rot] of [
     [-92, -18, "ʻEWA", "NORDSTROM · PARKING", 0],
     [78, 18, "DIAMOND HEAD", "MACY'S · CENTER COURT", Math.PI],
-    [94, -35, "MAUKA", "TARGET · THE LANAI", 0],
-    [-18, 51, "MAKAI", "FOOD COURT · ALA MOANA BLVD", Math.PI],
+    [94, -18, "MAUKA", "TARGET · THE LANAI", 0],
+    [-18, 65, "MAKAI", "FOOD COURT · ALA MOANA BLVD", Math.PI],
   ] as Array<[number, number, string, string, number]>) {
     addBox(root, colliders, [1.2, 9, 1.2], [x, 4.5, z], { material: materials.dark, collider: { minLevel: 0 } });
     addLabel(root, title, [x, 7.2, z + (rot === 0 ? 0.7 : -0.7)], [15, 5], rot, "rgba(29,47,45,.97)", "#f5d995", detail);
   }
+
+  const zonesByLevel = Array.from({ length: 4 }, (_, level) => interiors.zones
+    .filter((zone) => zone.level === level)
+    .sort((a, b) => a.width * a.depth - b.width * b.depth));
+  const findInterior = (level: number, x: number, z: number) => {
+    const levelZones = zonesByLevel[level] ?? [];
+    for (const zone of levelZones) {
+      if (pointInRect({
+        x: zone.x,
+        z: zone.z,
+        halfWidth: zone.width / 2,
+        halfDepth: zone.depth / 2,
+        rotation: zone.rotation,
+      }, x, z, 0.24)) return zone;
+    }
+    return null;
+  };
+  const isWalkable = (level: number, x: number, z: number) => {
+    if (findInterior(level, x, z)) return true;
+    return walkableZones.some((zone) => zone.level === level && pointInRect(zone, x, z, 0.32));
+  };
+  const colliderCellSize = 24;
+  const colliderIndex = Array.from({ length: 4 }, () => new Map<string, Collider[]>());
+  colliders.forEach((collider) => {
+    const cosine = Math.abs(Math.cos(collider.rotation));
+    const sine = Math.abs(Math.sin(collider.rotation));
+    const extentX = collider.halfWidth * cosine + collider.halfDepth * sine;
+    const extentZ = collider.halfWidth * sine + collider.halfDepth * cosine;
+    for (let level = Math.max(0, collider.minLevel); level <= Math.min(3, collider.maxLevel); level += 1) {
+      for (let cellX = Math.floor((collider.x - extentX) / colliderCellSize); cellX <= Math.floor((collider.x + extentX) / colliderCellSize); cellX += 1) {
+        for (let cellZ = Math.floor((collider.z - extentZ) / colliderCellSize); cellZ <= Math.floor((collider.z + extentZ) / colliderCellSize); cellZ += 1) {
+          const key = `${cellX}:${cellZ}`;
+          const bucket = colliderIndex[level].get(key);
+          if (bucket) bucket.push(collider);
+          else colliderIndex[level].set(key, [collider]);
+        }
+      }
+    }
+  });
+  const collides = (level: number, x: number, z: number, radius = 0.46) => {
+    const levelIndex = colliderIndex[level];
+    if (!levelIndex) return false;
+    const minCellX = Math.floor((x - radius) / colliderCellSize);
+    const maxCellX = Math.floor((x + radius) / colliderCellSize);
+    const minCellZ = Math.floor((z - radius) / colliderCellSize);
+    const maxCellZ = Math.floor((z + radius) / colliderCellSize);
+    for (let cellX = minCellX; cellX <= maxCellX; cellX += 1) {
+      for (let cellZ = minCellZ; cellZ <= maxCellZ; cellZ += 1) {
+        const bucket = levelIndex.get(`${cellX}:${cellZ}`);
+        if (bucket?.some((collider) => circleIntersectsRect(collider, x, z, radius))) return true;
+      }
+    }
+    return false;
+  };
+
+  batchStaticMeshes(root);
 
   const timeStyles = {
     day: { bg: "#91c2d6", fog: "#bfd4d7", hemi: 2.4, sun: 3.8, sunColor: "#fff1c7", top: "#4d9fca", horizon: "#f2d2a0", bottom: "#dbe9e4" },
@@ -637,23 +802,43 @@ export function buildAlaMoanaWorld(scene: THREE.Scene): WorldBuild {
     shader.uniforms.horizonColor.value.set(style.horizon);
     shader.uniforms.bottomColor.value.set(style.bottom);
     stageLight.intensity = mode === "day" ? 16 : mode === "dusk" ? 52 : 74;
-    materials.storefrontGlass.emissiveIntensity = mode === "day" ? 0.22 : mode === "dusk" ? 0.9 : 1.35;
+    interiors.setLightMode(mode);
   };
   setTime("dusk");
 
   return {
     colliders,
+    interiorZones: interiors.zones,
     animated,
+    isWalkable,
+    collides,
+    findInterior,
+    setActiveLevel: interiors.setActiveLevel,
     setTime,
     dispose: () => {
       scene.remove(root, sky, hemi, sun);
-      root.traverse((object) => {
+      const disposedGeometries = new Set<THREE.BufferGeometry>();
+      const disposedMaterials = new Set<THREE.Material>();
+      const disposedTextures = new Set<THREE.Texture>();
+      const collectMesh = (object: THREE.Object3D) => {
         if (object instanceof THREE.Mesh) {
-          if (object.material instanceof THREE.Material && object.material !== materials.storefrontGlass) object.material.dispose();
-          const map = object.material instanceof THREE.MeshBasicMaterial ? object.material.map : null;
-          map?.dispose();
+          disposedGeometries.add(object.geometry);
+          if (object instanceof THREE.InstancedMesh) object.dispose();
+          const objectMaterials = Array.isArray(object.material) ? object.material : [object.material];
+          objectMaterials.forEach((material) => {
+            for (const value of Object.values(material)) {
+              if (value instanceof THREE.Texture) disposedTextures.add(value);
+            }
+            disposedMaterials.add(material);
+          });
         }
-      });
+      };
+      root.traverse(collectMesh);
+      collectMesh(sky);
+      disposedTextures.forEach((texture) => texture.dispose());
+      disposedMaterials.forEach((material) => material.dispose());
+      disposedGeometries.forEach((geometry) => geometry.dispose());
+      root.clear();
     },
   };
 }

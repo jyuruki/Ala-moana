@@ -7,11 +7,15 @@ import {
   landmarks,
   LEVEL_HEIGHT,
   levelNames,
+  nestedVenues,
   researchSources,
   storefronts,
+  uniqueTenantCount,
   type Destination,
 } from "../lib/mallData";
-import { buildAlaMoanaWorld, type Collider, type WorldBuild } from "../lib/worldBuilder";
+import { getInteriorProfile, interiorArchetypeLabels } from "../lib/interiorData";
+import { localToWorld, nearestStoreEntrance } from "../lib/spatial";
+import { buildAlaMoanaWorld, type WorldBuild } from "../lib/worldBuilder";
 
 type TimeMode = "day" | "dusk" | "night";
 
@@ -25,38 +29,11 @@ type Player = {
   jumpVelocity: number;
 };
 
-type DirectoryEntry = Destination & { source: "landmark" | "store" };
+type DirectoryEntry = Destination & { source: "landmark" | "store" | "nested"; storeIndex?: number };
+type ContextAction = { key: string; label: string; run: () => void };
 
 const EYE_HEIGHT = 1.72;
-const PLAYER_RADIUS = 1.15;
-
-function sameRect(x: number, z: number, x1: number, x2: number, z1: number, z2: number) {
-  return x >= x1 && x <= x2 && z >= z1 && z <= z2;
-}
-
-function isWalkable(level: number, x: number, z: number) {
-  if (level === 0) return sameRect(x, z, -440, 410, -232, 238);
-  if (level === 3) return sameRect(x, z, 75, 305, -2, 110);
-  return (
-    sameRect(x, z, -310, 310, -27, 27) ||
-    sameRect(x, z, 54, 136, -123, 25) ||
-    (level === 1 && sameRect(x, z, -82, 72, 12, 87))
-  );
-}
-
-function hitsCollider(colliders: Collider[], level: number, x: number, z: number) {
-  for (const collider of colliders) {
-    if (level < collider.minLevel || level > collider.maxLevel) continue;
-    const box = collider.box;
-    if (
-      x + PLAYER_RADIUS > box.min.x &&
-      x - PLAYER_RADIUS < box.max.x &&
-      z + PLAYER_RADIUS > box.min.z &&
-      z - PLAYER_RADIUS < box.max.z
-    ) return true;
-  }
-  return false;
-}
+const PLAYER_RADIUS = 0.46;
 
 function compassLabel(yaw: number) {
   const normalized = ((yaw % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
@@ -64,7 +41,9 @@ function compassLabel(yaw: number) {
   return ["MAUKA · N", "MAUKA / ʻEWA", "ʻEWA · W", "MAKAI / ʻEWA", "MAKAI · S", "MAKAI / DH", "DIAMOND HEAD · E", "MAUKA / DH"][index];
 }
 
-function currentArea(player: Player) {
+function currentArea(player: Player, world?: WorldBuild | null) {
+  const interior = world?.findInterior(player.level, player.x, player.z);
+  if (interior) return interior.name;
   const sameLevel = landmarks.filter((item) => item.level === player.level);
   for (const item of sameLevel) {
     if (Math.hypot(player.x - item.x, player.z - item.z) < item.radius) return item.name;
@@ -75,6 +54,25 @@ function currentArea(player: Player) {
   if (player.x < -70) return "ʻEwa Wing";
   if (player.x > 70) return "Diamond Head Wing";
   return "Center Court";
+}
+
+function findSafeDestination(world: WorldBuild | null, level: number, x: number, z: number) {
+  if (!world) return { x, z };
+  const isSafe = (candidateX: number, candidateZ: number) => (
+    world.isWalkable(level, candidateX, candidateZ) &&
+    !world.collides(level, candidateX, candidateZ, PLAYER_RADIUS)
+  );
+  if (isSafe(x, z)) return { x, z };
+  for (let radius = 0.8; radius <= 18; radius += 0.8) {
+    for (let spoke = 0; spoke < 24; spoke += 1) {
+      const angle = (spoke / 24) * Math.PI * 2;
+      const candidateX = x + Math.cos(angle) * radius;
+      const candidateZ = z + Math.sin(angle) * radius;
+      if (isSafe(candidateX, candidateZ)) return { x: candidateX, z: candidateZ };
+    }
+  }
+  const fallback = level === 3 ? { x: 185, z: 18 } : { x: 0, z: level === 0 ? -8 : -22 };
+  return isSafe(fallback.x, fallback.z) ? fallback : { x, z };
 }
 
 function MiniMap({ x, z, yaw, level, expanded }: { x: number; z: number; yaw: number; level: number; expanded?: boolean }) {
@@ -126,20 +124,20 @@ export default function AlaMoanaExperience() {
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const keysRef = useRef(new Set<string>());
-  const playerRef = useRef<Player>({ x: -18, z: 176, level: 0, yaw: 0, pitch: -0.03, jump: 0, jumpVelocity: 0 });
+  const playerRef = useRef<Player>({ x: -15, z: 176, level: 0, yaw: 0, pitch: -0.03, jump: 0, jumpVelocity: 0 });
   const startedRef = useRef(false);
   const travelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ambienceRef = useRef<{ context: AudioContext; gain: GainNode } | null>(null);
   const touchRef = useRef({ moveId: -1, lookId: -1, moveStartX: 0, moveStartY: 0, lookX: 0, lookY: 0, moveX: 0, moveY: 0 });
   const joystickKnobRef = useRef<HTMLDivElement>(null);
   const uiRef = useRef({ directoryOpen: false, mapOpen: false, aboutOpen: false, paused: false, transitioning: false });
-  const actionRef = useRef<string | null>(null);
+  const actionRef = useRef<ContextAction | null>(null);
 
   const [ready, setReady] = useState(false);
   const [started, setStarted] = useState(false);
   const [pointerLocked, setPointerLocked] = useState(false);
   const [selectedStart, setSelectedStart] = useState("centerstage");
-  const [hud, setHud] = useState({ x: -18, z: 176, yaw: 0, level: 0, area: "Ala Moana Boulevard" });
+  const [hud, setHud] = useState({ x: -15, z: 176, yaw: 0, level: 0, area: "Ala Moana Boulevard" });
   const [directoryOpen, setDirectoryOpen] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -154,23 +152,41 @@ export default function AlaMoanaExperience() {
 
   const directoryEntries = useMemo<DirectoryEntry[]>(() => {
     const storeEntries: DirectoryEntry[] = storefronts.map((store, index) => {
-      const normalX = Math.sin(store.rotation);
-      const normalZ = Math.cos(store.rotation);
+      const entry = localToWorld(store, 0, 2.8);
+      const profile = getInteriorProfile(store);
       return {
         id: `store-${index}`,
         name: store.name,
-        detail: `${levelNames[store.level]} · ${store.wing}${store.category === "food" ? " · dining" : ""}`,
+        detail: `${levelNames[store.level]} · ${store.wing} · ${interiorArchetypeLabels[profile.archetype]} · enterable`,
         level: store.level,
-        x: store.x + normalX * 5.8,
-        z: store.z + normalZ * 5.8,
+        x: entry.x,
+        z: entry.z,
         yaw: store.rotation,
         category: store.category === "food" ? "dining" : "wing",
         source: "store",
+        storeIndex: index,
       };
+    });
+    const nestedEntries: DirectoryEntry[] = nestedVenues.flatMap((venue, index) => {
+      const parent = storefronts.find((store) => store.name === venue.parent && store.level === venue.parentLevel);
+      if (!parent) return [];
+      const entry = localToWorld(parent, venue.offsetU, venue.offsetV + 2.45);
+      return [{
+        id: `venue-${index}`,
+        name: venue.name,
+        detail: `${levelNames[parent.level]} · inside ${venue.parent} · ${venue.detail}`,
+        level: parent.level,
+        x: entry.x,
+        z: entry.z,
+        yaw: parent.rotation,
+        category: venue.category === "food" ? "dining" : "wing",
+        source: "nested" as const,
+      }];
     });
     return [
       ...destinations.map((item) => ({ ...item, source: "landmark" as const })),
       ...storeEntries,
+      ...nestedEntries,
     ];
   }, []);
 
@@ -212,13 +228,15 @@ export default function AlaMoanaExperience() {
 
   const setPlayerDestination = useCallback((destination: Pick<Destination, "x" | "z" | "yaw" | "level">) => {
     const player = playerRef.current;
-    player.x = destination.x;
-    player.z = destination.z;
+    const safe = findSafeDestination(worldRef.current, destination.level, destination.x, destination.z);
+    player.x = safe.x;
+    player.z = safe.z;
     player.yaw = destination.yaw;
     player.pitch = -0.03;
     player.level = destination.level;
     player.jump = 0;
     player.jumpVelocity = 0;
+    worldRef.current?.setActiveLevel(player.level);
     const camera = cameraRef.current;
     if (camera) {
       camera.position.set(player.x, player.level * LEVEL_HEIGHT + EYE_HEIGHT, player.z);
@@ -244,11 +262,11 @@ export default function AlaMoanaExperience() {
     const current = playerRef.current;
     const safeTarget = Math.max(0, Math.min(3, targetLevel));
     if (safeTarget === current.level) return;
-    const defaultPoint = safeTarget === 3
-      ? { x: 185, z: 18, yaw: Math.PI }
-      : safeTarget === 2
-        ? { x: 185, z: 0, yaw: Math.PI / 2 }
-        : { x: Math.max(-285, Math.min(285, current.x)), z: Math.max(-18, Math.min(18, current.z)), yaw: current.yaw };
+    const landings = safeTarget === 3
+      ? [{ x: 185, z: 7 }]
+      : [{ x: -125, z: -2 }, { x: 0, z: -22 }, { x: 95, z: -15 }, { x: 185, z: 0 }];
+    const landing = landings.sort((a, b) => Math.hypot(current.x - a.x, current.z - a.z) - Math.hypot(current.x - b.x, current.z - b.z))[0];
+    const defaultPoint = { ...landing, yaw: current.yaw };
     travelTo({ ...defaultPoint, level: safeTarget, name: levelNames[safeTarget], detail: "Arrived via the nearest vertical circulation core" });
   }, [travelTo]);
 
@@ -302,12 +320,24 @@ export default function AlaMoanaExperience() {
         setDirectoryOpen((value) => !value);
       }
       if (event.code === "Escape") setPaused(true);
-      if (event.code === "KeyE" && actionRef.current) {
-        const next = playerRef.current.level === 3 ? 2 : playerRef.current.level + 1;
-        moveLevel(next);
+      if (event.code === "KeyE" && actionRef.current && !event.repeat) {
+        event.preventDefault();
+        actionRef.current.run();
       }
     };
     const onKeyUp = (event: KeyboardEvent) => keysRef.current.delete(event.code);
+    const resetInputs = () => {
+      keysRef.current.clear();
+      const touch = touchRef.current;
+      touch.moveId = -1;
+      touch.lookId = -1;
+      touch.moveX = 0;
+      touch.moveY = 0;
+      if (joystickKnobRef.current) joystickKnobRef.current.style.transform = "translate(0,0)";
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") resetInputs();
+    };
     const onPointerLock = () => {
       const locked = document.pointerLockElement === renderer.domElement;
       setPointerLocked(locked);
@@ -373,8 +403,10 @@ export default function AlaMoanaExperience() {
     };
 
     window.addEventListener("resize", onResize);
+    window.addEventListener("blur", resetInputs);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     document.addEventListener("pointerlockchange", onPointerLock);
     document.addEventListener("mousemove", onMouseMove);
     renderer.domElement.addEventListener("pointerdown", onCanvasPointerDown);
@@ -415,11 +447,18 @@ export default function AlaMoanaExperience() {
           const cos = Math.cos(player.yaw);
           const dx = (inputX * cos + inputZ * sin) * speed;
           const dz = (-inputX * sin + inputZ * cos) * speed;
-          const nextX = player.x + dx;
-          const nextZ = player.z + dz;
-          if (isWalkable(player.level, nextX, player.z) && !hitsCollider(world.colliders, player.level, nextX, player.z)) player.x = nextX;
-          if (isWalkable(player.level, player.x, nextZ) && !hitsCollider(world.colliders, player.level, player.x, nextZ)) player.z = nextZ;
-          moving = true;
+          const substeps = Math.max(1, Math.ceil(Math.hypot(dx, dz) / 0.24));
+          const stepX = dx / substeps;
+          const stepZ = dz / substeps;
+          for (let step = 0; step < substeps; step += 1) {
+            const beforeX = player.x;
+            const beforeZ = player.z;
+            const nextX = player.x + stepX;
+            if (world.isWalkable(player.level, nextX, player.z) && !world.collides(player.level, nextX, player.z, PLAYER_RADIUS)) player.x = nextX;
+            const nextZ = player.z + stepZ;
+            if (world.isWalkable(player.level, player.x, nextZ) && !world.collides(player.level, player.x, nextZ, PLAYER_RADIUS)) player.z = nextZ;
+            moving ||= player.x !== beforeX || player.z !== beforeZ;
+          }
         }
         if ((keys.has("Space") || keys.has("KeyJ")) && player.jump === 0) {
           player.jumpVelocity = 5.7;
@@ -443,15 +482,41 @@ export default function AlaMoanaExperience() {
 
       if (elapsed - lastHud > 0.16) {
         lastHud = elapsed;
-        const area = currentArea(player);
+        const area = currentArea(player, world);
         setHud({ x: player.x, z: player.z, yaw: player.yaw, level: player.level, area });
-        const cores = [[-125, -2], [0, -8], [95, -42], [185, 0]];
-        const nearCore = cores.some(([x, z]) => Math.hypot(player.x - x, player.z - z) < 11);
-        const action = nearCore ? (player.level === 3 ? "E · Descend to Level 3" : `E · Ride to ${levelNames[player.level + 1]}`) : "";
-        if (action !== lastNear) {
-          lastNear = action;
-          actionRef.current = action || null;
-          setNearAction(action || null);
+        const cores = [[-125, -2], [0, -22], [95, -15], [185, 0]];
+        const nearCore = cores
+          .map(([x, z], index) => ({ index, distance: Math.hypot(player.x - x, player.z - z) }))
+          .sort((a, b) => a.distance - b.distance)[0];
+        let contextAction: ContextAction | null = null;
+        if (nearCore && nearCore.distance < 10.5) {
+          const nextLevel = player.level === 3 ? 2 : player.level + 1;
+          contextAction = {
+            key: `core-${nearCore.index}-${player.level}`,
+            label: `E · Ride to ${levelNames[nextLevel]}`,
+            run: () => moveLevel(nextLevel),
+          };
+        } else {
+          const nearbyStore = nearestStoreEntrance(storefronts, player.level, player.x, player.z);
+          if (nearbyStore) {
+            const zone = world.interiorZones.find((item) => item.id === `store-${nearbyStore.index}`);
+            if (zone) {
+              contextAction = {
+                key: `store-${nearbyStore.index}`,
+                label: `E · Enter ${zone.name}`,
+                run: () => {
+                  setPlayerDestination({ level: zone.level, x: zone.insideX, z: zone.insideZ, yaw: storefronts[nearbyStore.index].rotation });
+                  setToast({ title: zone.name, detail: zone.signature });
+                },
+              };
+            }
+          }
+        }
+        const actionKey = contextAction?.key ?? "";
+        actionRef.current = contextAction;
+        if (actionKey !== lastNear) {
+          lastNear = actionKey;
+          setNearAction(contextAction?.label ?? null);
         }
         const landmark = landmarks.find((item) => item.level === player.level && Math.hypot(player.x - item.x, player.z - item.z) < Math.min(10, item.radius * 0.45));
         if (landmark && landmark.name !== lastLandmark) {
@@ -468,8 +533,10 @@ export default function AlaMoanaExperience() {
     return () => {
       cancelAnimationFrame(frame);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("blur", resetInputs);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       document.removeEventListener("pointerlockchange", onPointerLock);
       document.removeEventListener("mousemove", onMouseMove);
       renderer.domElement.removeEventListener("pointerdown", onCanvasPointerDown);
@@ -492,6 +559,12 @@ export default function AlaMoanaExperience() {
 
   useEffect(() => {
     uiRef.current = { directoryOpen, mapOpen, aboutOpen, paused, transitioning };
+    if (directoryOpen || mapOpen || aboutOpen || paused || transitioning) {
+      keysRef.current.clear();
+      touchRef.current.moveX = 0;
+      touchRef.current.moveY = 0;
+      if (joystickKnobRef.current) joystickKnobRef.current.style.transform = "translate(0,0)";
+    }
   }, [directoryOpen, mapOpen, aboutOpen, paused, transitioning]);
 
   useEffect(() => {
@@ -538,7 +611,7 @@ export default function AlaMoanaExperience() {
           <div className="loading-mark"><span>A</span><i /></div>
           <p>Building Oʻahu&apos;s open-air center</p>
           <div className="loading-track"><i /></div>
-          <small>350+ storefront placements · four levels · parking and grounds</small>
+          <small>{uniqueTenantCount} current tenants · {storefronts.length} enterable store floors · four levels, parking and grounds</small>
         </section>
       )}
 
@@ -548,7 +621,7 @@ export default function AlaMoanaExperience() {
             <p className="eyebrow">OʻAHU · HAWAIʻI · UNOFFICIAL RECREATION</p>
             <h1>ALA MOANA</h1>
             <p className="welcome-deck">
-              Walk a researched, full-site interpretation of the world&apos;s largest open-air shopping center—from Ala Moana Boulevard through Centerstage, the koi gardens, four retail levels and the parking decks.
+              Walk a researched, full-site interpretation of the world&apos;s largest open-air shopping center—from Ala Moana Boulevard through Centerstage, the koi gardens, four retail levels, detailed shops and the parking decks.
             </p>
             <div className="start-grid" role="radiogroup" aria-label="Starting point">
               {[
@@ -563,17 +636,17 @@ export default function AlaMoanaExperience() {
             </div>
             <button className="enter-button" onClick={begin}>Enter the center <span>→</span></button>
             <div className="welcome-notes">
-              <span>WASD to walk</span><span>Mouse to look</span><span>Shift to move faster</span><span>M for map</span>
+              <span>WASD to walk</span><span>Mouse to look</span><span>E to enter stores</span><span>Shift to move faster</span><span>M for map</span>
             </div>
           </div>
           <div className="welcome-map-wrap">
-            <MiniMap x={selectedStart === "makai-arrival" ? -18 : selectedStart === "ewa-garden" ? -150 : 0} z={selectedStart === "makai-arrival" ? 176 : selectedStart === "ewa-garden" ? 1 : -8} yaw={selectedStart === "makai-arrival" ? 0 : Math.PI} level={selectedStart === "ewa-garden" ? 1 : 0} expanded />
+            <MiniMap x={selectedStart === "makai-arrival" ? -15 : selectedStart === "ewa-garden" ? -150 : 0} z={selectedStart === "makai-arrival" ? 176 : selectedStart === "ewa-garden" ? 1 : -8} yaw={selectedStart === "makai-arrival" ? 0 : Math.PI} level={selectedStart === "ewa-garden" ? 1 : 0} expanded />
             <div className="model-stats">
               <div><strong>4</strong><span>walkable levels</span></div>
-              <div><strong>6</strong><span>parking structures</span></div>
-              <div><strong>{storefronts.length}</strong><span>named façades</span></div>
+              <div><strong>{uniqueTenantCount}</strong><span>current tenants</span></div>
+              <div><strong>{storefronts.length}</strong><span>store floors</span></div>
             </div>
-            <p>Built from current directories, level maps, aerials, engineering references and local reporting.</p>
+            <p>Built from current directories, level maps, aerials, architecture references and publicly available storefront photography.</p>
           </div>
         </section>
       )}
@@ -605,7 +678,7 @@ export default function AlaMoanaExperience() {
           {!isTouch && !pointerLocked && !paused && <button className="relock-hint" onClick={() => canvasRef.current?.requestPointerLock().catch(() => undefined)}>Click to look around</button>}
 
           {nearAction && (
-            <button className="interaction-prompt" onClick={() => moveLevel(playerRef.current.level === 3 ? 2 : playerRef.current.level + 1)}>{nearAction}</button>
+            <button className="interaction-prompt" onClick={() => actionRef.current?.run()}>{nearAction}</button>
           )}
 
           {toast && (
@@ -685,9 +758,9 @@ export default function AlaMoanaExperience() {
         <section className="modal-backdrop" role="dialog" aria-modal="true" aria-label="About this recreation">
           <div className="about-card">
             <header><div><p className="eyebrow">RESEARCH NOTES</p><h2>An interpretive digital twin</h2></div><button className="close-button" onClick={() => setAboutOpen(false)} aria-label="Close">×</button></header>
-            <p>This is an unofficial, hand-built spatial interpretation designed for recognition and exploration—not a survey-grade model. The overall footprint, anchors, wings, parking massing, direction system and major landmarks follow public references; individual storefront dimensions and some circulation details are simplified for browser performance.</p>
+            <p>This is an unofficial, hand-built spatial interpretation designed for recognition and exploration—not a survey-grade model. The footprint, anchors, wings, parking massing, direction system and landmarks follow public references. Every current directory tenant is represented; every standalone placement has an enterable, furnished interior, while in-anchor cafés and restaurants appear as detailed nested venues. Prominent stores use hand-authored cues derived from official imagery, local reporting, and public Google Images/Yelp photography used only as visual reference.</p>
             <div className="about-columns">
-              <div><h3>Snapshot</h3><ul><li>Current directory researched in August 2026</li><li>Former Neiman Marcus shell shown vacant</li><li>Existing Macy&apos;s makai lot retained</li><li>Planned Kālia rail station not depicted as complete</li></ul></div>
+              <div><h3>Snapshot</h3><ul><li>{uniqueTenantCount} current/open tenant names reconciled to the official directory</li><li>{storefronts.length} enterable store floors plus {nestedVenues.length} in-anchor venue vignettes</li><li>Reference-led hero interiors plus category-specific fixtures for every tenant</li><li>Former Neiman Marcus shell shown vacant</li><li>Collision-safe doors, rails, planters, landmarks and circulation zones</li></ul></div>
               <div><h3>Primary references</h3><ul className="source-list">{researchSources.map((source) => <li key={source.url}><a href={source.url} target="_blank" rel="noreferrer">{source.label} ↗</a></li>)}</ul></div>
             </div>
             <p className="legal-note">All retailer names and Ala Moana Center references identify real-world locations for wayfinding context. This fan-built project is not affiliated with or endorsed by the center, its owner, or its tenants.</p>
